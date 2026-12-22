@@ -86,9 +86,12 @@ def get_tournament_info(link: str, session: requests.Session) -> dict:
             "unexpected status %s for tournament %s" % (resp.status_code, link)
         )
     dom = etree.HTML(resp.text)
-    name_nodes = dom.xpath("/html/body/main/div/h2/text()")
+    # The title used to be <h2>; seen as <h1> on 2026-12-22. Accept both.
+    name_nodes = dom.xpath(
+        "/html/body/main/div/*[self::h1 or self::h2]/text()"
+    )
     if not name_nodes:
-        raise GoldfishPageFormatError("missing h2 on %s" % link)
+        raise GoldfishPageFormatError("missing title h1/h2 on %s" % link)
     tournament_name = name_nodes[0]
     p2_texts = dom.xpath("/html/body/main/div/p[2]/text()")
     if len(p2_texts) < 2:
@@ -175,9 +178,11 @@ def get_decks(link: str, session: requests.Session) -> list[dict]:
         except (ValueError, TypeError):
             continue
 
-    # if it has next page
+    # if it has next page. Do not rely on rel="next": the site dropped it (seen
+    # 2026-12-22). On the last page the <li> is marked "disabled".
     next_page_elems = etree.HTML(text_body).xpath(
-        '//li[contains(@class, "next")]/a[contains(@class, "page-link") and contains(@rel, "next")]'
+        '//li[contains(@class, "next") and not(contains(@class, "disabled"))]'
+        '/a[contains(@class, "page-link") and @href]'
     )
     if len(next_page_elems) > 0:
         next_page_link = next_page_elems[0].get("href")

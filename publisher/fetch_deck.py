@@ -125,17 +125,19 @@ def fetch_widget(deck_id: int, session: requests.Session) -> dict:
     if dom is None:
         raise GoldfishV2Error(f"widget html unparseable for deck {deck_id}")
 
-    title_nodes = dom.xpath('//h1[@class="title"]/text()')
+    # The title used to be <h1>; seen as <h2> on 2026-12-22. Accept both.
+    title_xpath = '//*[self::h1 or self::h2][@class="title"]'
+    title_nodes = dom.xpath(title_xpath + "/text()")
     if not title_nodes:
-        raise GoldfishV2Error(f"widget missing h1.title for deck {deck_id}")
+        raise GoldfishV2Error(f"widget missing title h1/h2 for deck {deck_id}")
     name = title_nodes[0].strip()
     if not name:
         # widget title is "\n<deck name>\n" with whitespace lines
         name = " ".join(t.strip() for t in title_nodes if t.strip())
     if not name:
-        raise GoldfishV2Error(f"widget h1.title is empty for deck {deck_id}")
+        raise GoldfishV2Error(f"widget title is empty for deck {deck_id}")
 
-    author_nodes = dom.xpath('//h1[@class="title"]/span[@class="author"]/text()')
+    author_nodes = dom.xpath(title_xpath + '/span[@class="author"]/text()')
     player_name = author_nodes[0][3:].strip() if author_nodes else ""
 
     cover_nodes = dom.xpath(
