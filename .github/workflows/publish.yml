@@ -1,10 +1,11 @@
 name: publish
 
 on:
-  # Schedule disabled on 2026-11-03: the upstream site now returns a Cloudflare
-  # challenge (403) to GitHub Actions runners. Manual dispatch still works.
-  # schedule:
-  #   - cron: '23 */3 * * *'
+  # Twice a day to keep the load on the upstream site low. Was paused from
+  # 2026-11-03 to 2026-12-22, when the site answered GitHub Actions runners with
+  # a Cloudflare challenge (403).
+  schedule:
+    - cron: '23 10,22 * * *'  # 18:23 and 06:23 Beijing time
   workflow_dispatch:
 
 concurrency:

@@ -1,7 +1,9 @@
-"""Offline tests: an event page is visited only when the event is new or grown.
+"""Offline tests: an event page is visited once; only events dated today or
+yesterday are visited again, and only when they have grown.
 
 No network, no OSS: the site and the bucket are in-memory fakes.
 """
+import datetime
 import re
 import sys
 import types
@@ -16,11 +18,17 @@ from publisher.fetch_listing import _listed_deck_count
 PREVIEW = 2  # decks the fake listing shows before "View All"
 
 
+def days_ago(n: int) -> str:
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    return (today - datetime.timedelta(days=n)).isoformat()
+
+
 class FakeSite:
     """Stands in for requests.Session."""
 
     def __init__(self, events: dict[int, list[int]]):
         self.events = events
+        self.dates: dict[int, str] = {}  # default: today
         self.title_tag = "h1"
         self.visited: list[int] = []
 
@@ -44,7 +52,7 @@ class FakeSite:
         t = self.title_tag
         return (
             f"<html><body><main><div><{t}>E{tid}</{t}><p>x</p>"
-            "<p>\nFormat: Standard\n<br/>\n Date: 2026-12-22\n<br/></p>"
+            f"<p>\nFormat: Standard\n<br/>\n Date: {self.dates.get(tid, days_ago(0))}\n<br/></p>"
             f'<table class="table-tournament">{rows}</table></div></main></body></html>'
         )
 
@@ -102,7 +110,7 @@ def env(monkeypatch):
     )
 
 
-def test_unchanged_events_are_not_visited_but_stay_in_manifest(env):
+def test_stored_events_are_not_visited_but_stay_in_manifest(env):
     assert env.run() == 0
     assert env.site.visited == [1, 2]  # one GET per event, not two
     first = env.bucket["latest"]
@@ -112,15 +120,28 @@ def test_unchanged_events_are_not_visited_but_stay_in_manifest(env):
     second = env.bucket["latest"]
     assert second["tournaments"] == first["tournaments"]
     assert second["decks"] == first["decks"]
-    assert second["stats"]["tournaments_unchanged"] == 2
+    assert second["stats"]["tournaments_not_visited"] == 2
 
 
-def test_grown_event_is_visited_again(env):
+@pytest.mark.parametrize("age", [0, 1])
+def test_recent_event_is_visited_again_only_when_it_grew(env, age):
+    env.site.dates[2] = days_ago(age)
     env.run()
+    env.run()
+    assert env.site.visited == []
     env.site.events[2].append(23)
     assert env.run() == 0
     assert env.site.visited == [2] and env.fetched == [23]
     assert len(env.bucket["tournaments/2.json"]["decks"]) == 3
+
+
+def test_older_event_is_visited_once_even_if_it_grows(env):
+    env.site.dates[2] = days_ago(2)
+    env.run()
+    assert env.site.visited == [1, 2]  # new to us, so visited in spite of its age
+    env.site.events[2].append(23)
+    assert env.run() == 0
+    assert env.site.visited == [] and env.fetched == []
 
 
 def test_failed_deck_is_retried_without_visiting_the_event(env):

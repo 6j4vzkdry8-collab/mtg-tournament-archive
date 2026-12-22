@@ -6,7 +6,7 @@ End-to-end flow per run:
         |
         v
     tournament details + deck id list  ->  tournaments/<id>.json
-        |                                  (unchanged ones are read from OSS)
+        |                                  (stored ones are read from OSS)
         |
         v
     per deck widget + component        ->  decks/<id>.json (skip-if-exists)
@@ -15,9 +15,11 @@ End-to-end flow per run:
     manifest + atomic latest.json update
 
 Design notes:
-  - A tournament page is visited only when the listing shows more decks than
-    the JSON already in OSS (events keep growing for a while after they first
-    appear). Unchanged tournaments are read back from OSS and still go into
+  - Keep the load on the site low: a tournament page is visited once. Only
+    events dated today or yesterday (REVISIT_GRACE_DAYS) are visited again,
+    and only when the listing shows more decks than the JSON in OSS, because
+    some events are entered incompletely at first.
+  - Tournaments that are not visited are read back from OSS and still go into
     the manifest, because consumers only look at the latest one. Their decks
     go through the per-deck check below, so failed decks are still retried.
   - Decks are deduped via OSS head_object: each deck = 2 endpoint hits +
@@ -60,6 +62,9 @@ from publisher.fetch_listing import (
 )
 
 DEFAULT_FORMATS = ["standard", "modern", "legacy", "pioneer", "pauper", "vintage", "premodern"]
+
+# A stored tournament may be visited again until this many days after its date.
+REVISIT_GRACE_DAYS = 1
 
 # Realistic browser UA. The mtggoldfish CDN happily 200s this; a default
 # python-requests UA gets weird treatment.
@@ -190,18 +195,27 @@ def fetch_tournament_full(
     }
 
 
-def load_unchanged_tournament(uploader, tour_ref: dict) -> dict | None:
-    """Return the tournament JSON stored in OSS if it already has every deck
-    the listing shows, else None (never stored / has grown / count unknown).
+def load_stored_tournament(
+    uploader, tour_ref: dict, today: datetime.date
+) -> dict | None:
+    """Return the tournament JSON stored in OSS if the page must not be visited
+    again, else None:
+      - never stored: visit
+      - older than REVISIT_GRACE_DAYS: never again, whatever the listing shows
+      - within the grace period: only if the listing shows more decks than
+        stored, or does not tell
     """
-    deck_count = tour_ref.get("deck_count")
-    if not deck_count:
-        return None
     tour_id = tour_ref["link"].split("/")[2]
     stored = uploader.get_json(uploader.key_for("tournaments", f"{tour_id}.json"))
-    if not stored or len(stored.get("decks") or []) < deck_count:
+    if not stored:
         return None
-    return stored
+    grace_start = today - datetime.timedelta(days=REVISIT_GRACE_DAYS)
+    if stored["date"] < grace_start.isoformat():  # both are YYYY-MM-DD
+        return stored
+    deck_count = tour_ref.get("deck_count")
+    if deck_count and len(stored["decks"]) >= deck_count:
+        return stored
+    return None
 
 
 def fetch_deck_full(deck_id: int, session: requests.Session) -> dict:
@@ -244,7 +258,8 @@ def run(
     tournaments, errors = collect_listing(session, formats)
     _log(f"listing done: {len(tournaments)} tournaments total, {len(errors)} errors")
 
-    # ---- 2. tournaments: visit only new / grown ones, rest comes from OSS ----
+    # ---- 2. tournaments: visit new ones + recent ones that grew, rest from OSS ----
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     tour_results: list[dict] = []
     deck_refs: list[dict] = []
     visited_ok = 0
@@ -254,7 +269,7 @@ def run(
         fmat_hint = tour_ref["format"]
         stored = None
         if uploader is not None:
-            stored = load_unchanged_tournament(uploader, tour_ref)
+            stored = load_stored_tournament(uploader, tour_ref, today)
         try:
             tour_full = stored or fetch_tournament_full(link, fmat_hint, session)
         except (
@@ -292,7 +307,7 @@ def run(
         _log(
             f"tournament [{i+1}/{len(tournaments)}] {link} fmt={tour_full['format']} "
             f"date={tour_full['date']} decks={len(tour_full['decks'])}"
-            f"{' (unchanged, not visited)' if stored else ''}"
+            f"{' (stored, not visited)' if stored else ''}"
         )
         if stored:
             continue
@@ -307,7 +322,7 @@ def run(
 
     _log(
         f"tournaments done: {len(tour_results)} ok "
-        f"({visited_ok} visited, {len(tour_results) - visited_ok} unchanged) / "
+        f"({visited_ok} visited, {len(tour_results) - visited_ok} stored) / "
         f"{visited_failed} failed / {len(deck_refs)} deck refs collected"
     )
 
@@ -422,7 +437,7 @@ def run(
         "decks": fetched_deck_refs,
         "stats": {
             "tournaments_ok": len(tour_results),
-            "tournaments_unchanged": len(tour_results) - visited_ok,
+            "tournaments_not_visited": len(tour_results) - visited_ok,
             "decks_fetched": fetched_count,
             "decks_skipped_existing": skipped_existing,
             "decks_failed": failed_count,
