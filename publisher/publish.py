@@ -5,7 +5,8 @@ End-to-end flow per run:
     listing (per format)
         |
         v
-    tournament details + deck id list  ->  tournaments/<id>.json (overwrite)
+    tournament details + deck id list  ->  tournaments/<id>.json
+        |                                  (unchanged ones are read from OSS)
         |
         v
     per deck widget + component        ->  decks/<id>.json (skip-if-exists)
@@ -14,10 +15,11 @@ End-to-end flow per run:
     manifest + atomic latest.json update
 
 Design notes:
-  - Tournament details are always re-fetched: the listing only exposes the
-    most recent ~10 entries, and we need each detail page to discover its
-    deck id list. Overwriting the tournament JSON in OSS is idempotent and
-    cheap.
+  - A tournament page is visited only when the listing shows more decks than
+    the JSON already in OSS (events keep growing for a while after they first
+    appear). Unchanged tournaments are read back from OSS and still go into
+    the manifest, because consumers only look at the latest one. Their decks
+    go through the per-deck check below, so failed decks are still retried.
   - Decks are deduped via OSS head_object: each deck = 2 endpoint hits +
     sleep ~10s, so skipping cached decks is the dominant win.
   - Failure tolerance: a single tour / deck failure only adds an entry to
@@ -53,6 +55,7 @@ from publisher.fetch_listing import (
     GoldfishPageFormatError,
     get_decks,
     get_tournament_info,
+    get_tournament_page,
     get_tournaments,
 )
 
@@ -174,9 +177,10 @@ def fetch_tournament_full(
     fmat_hint comes from the listing layer; used as a fallback if the detail
     page parser cannot extract a Format line.
     """
-    info = get_tournament_info(link, session)
+    page_html = get_tournament_page(link, session)
+    info = get_tournament_info(link, session, page_html)
     fmat = (info.get("format") or fmat_hint or "").lower()
-    decks = get_decks(link, session)
+    decks = get_decks(link, session, page_html)
     return {
         "source_tour_id": info["source_tour_id"],
         "tournament_name": info["tournament_name"],
@@ -184,6 +188,20 @@ def fetch_tournament_full(
         "format": fmat,
         "decks": decks,
     }
+
+
+def load_unchanged_tournament(uploader, tour_ref: dict) -> dict | None:
+    """Return the tournament JSON stored in OSS if it already has every deck
+    the listing shows, else None (never stored / has grown / count unknown).
+    """
+    deck_count = tour_ref.get("deck_count")
+    if not deck_count:
+        return None
+    tour_id = tour_ref["link"].split("/")[2]
+    stored = uploader.get_json(uploader.key_for("tournaments", f"{tour_id}.json"))
+    if not stored or len(stored.get("decks") or []) < deck_count:
+        return None
+    return stored
 
 
 def fetch_deck_full(deck_id: int, session: requests.Session) -> dict:
@@ -226,14 +244,19 @@ def run(
     tournaments, errors = collect_listing(session, formats)
     _log(f"listing done: {len(tournaments)} tournaments total, {len(errors)} errors")
 
-    # ---- 2. tournaments: always full re-fetch (overwrite OSS) ----
+    # ---- 2. tournaments: visit only new / grown ones, rest comes from OSS ----
     tour_results: list[dict] = []
     deck_refs: list[dict] = []
+    visited_ok = 0
+    visited_failed = 0
     for i, tour_ref in enumerate(tournaments):
         link = tour_ref["link"]
         fmat_hint = tour_ref["format"]
+        stored = None
+        if uploader is not None:
+            stored = load_unchanged_tournament(uploader, tour_ref)
         try:
-            tour_full = fetch_tournament_full(link, fmat_hint, session)
+            tour_full = stored or fetch_tournament_full(link, fmat_hint, session)
         except (
             GoldfishPageFormatError,
             requests.RequestException,
@@ -247,6 +270,7 @@ def run(
                     "msg": str(e),
                 }
             )
+            visited_failed += 1
             _log(f"tournament {link} FAIL: {type(e).__name__}: {e}")
             continue
         tour_results.append(tour_full)
@@ -268,7 +292,11 @@ def run(
         _log(
             f"tournament [{i+1}/{len(tournaments)}] {link} fmt={tour_full['format']} "
             f"date={tour_full['date']} decks={len(tour_full['decks'])}"
+            f"{' (unchanged, not visited)' if stored else ''}"
         )
+        if stored:
+            continue
+        visited_ok += 1
         if uploader is not None:
             key = uploader.key_for("tournaments", f"{tour_full['source_tour_id']}.json")
             uploader.put_json(key, tour_full)
@@ -278,7 +306,9 @@ def run(
             time.sleep(random.uniform(3.0, 6.0))
 
     _log(
-        f"tournaments done: {len(tour_results)} ok / {len(deck_refs)} deck refs collected"
+        f"tournaments done: {len(tour_results)} ok "
+        f"({visited_ok} visited, {len(tour_results) - visited_ok} unchanged) / "
+        f"{visited_failed} failed / {len(deck_refs)} deck refs collected"
     )
 
     # ---- 3. decks: skip-if-exists via head_object ----
@@ -392,6 +422,7 @@ def run(
         "decks": fetched_deck_refs,
         "stats": {
             "tournaments_ok": len(tour_results),
+            "tournaments_unchanged": len(tour_results) - visited_ok,
             "decks_fetched": fetched_count,
             "decks_skipped_existing": skipped_existing,
             "decks_failed": failed_count,
@@ -417,6 +448,10 @@ def run(
     # outcome should turn the CI job red.
     if len(tour_results) == 0:
         _log("HARD FAILURE: 0 tournaments fetched; returning non-zero exit code")
+        return 2
+    # Tournaments read back from OSS must not hide a site redesign / block.
+    if visited_failed and not visited_ok:
+        _log(f"HARD FAILURE: all {visited_failed} visited tournaments failed")
         return 2
     return 0
 

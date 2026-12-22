@@ -58,6 +58,8 @@ def test_listing_schema(session):
     for t in tours:
         assert isinstance(t["link"], str) and t["link"].startswith("/tournament/")
         assert t["format"] == "standard"
+    # Without counts every event page would be visited again on each run
+    assert all(t["deck_count"] for t in tours), "deck counts missing (layout change?)"
 
 
 def test_tournament_info_schema(session):
